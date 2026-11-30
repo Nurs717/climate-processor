@@ -1,4 +1,5 @@
-# The VM runs as this account: it may read images and three secrets, nothing else.
+# The VM runs as this account: it may read images, read the four application secrets and add backups to
+# the backups bucket, nothing else.
 resource "google_service_account" "climate_vm" {
   account_id   = "climate-vm"
   display_name = "climate-vm runtime"
