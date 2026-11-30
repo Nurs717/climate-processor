@@ -1,7 +1,7 @@
 # Infrastructure (Terraform)
 
 The core of the Google Cloud setup is described as code: the VM, its network, the service
-accounts and their permissions, the image registry, the secret containers, and the Workload
+accounts and their permissions, the image registry, the secret containers, the backups bucket, and the Workload
 Identity pool that lets GitHub Actions deploy without keys. The code was written **after** the
 resources already existed and brought under Terraform with `import` blocks, so the first plan
 reported no changes and nothing was recreated.
@@ -20,13 +20,16 @@ reported no changes and nothing was recreated.
 | `wif.tf` | Workload Identity pool and provider for GitHub, limited to this repository on `main` |
 | `registry.tf` | Artifact Registry repository with a cleanup policy (keeps the 5 newest versions) |
 | `secrets.tf` | the four Secret Manager secrets, **without values** |
+| `backups.tf` | the private bucket for the nightly backups (database copies expire after 30 days) and the VM's right to add and read objects, not to delete them |
 
 Not in Terraform, on purpose:
 
 - **Secret values.** They would end up in the state. They are added with `gcloud secrets versions add`,
   see [`deploy/gcp/README.md`](../deploy/gcp/README.md).
 - **Software on the VM:** Docker, swap, the CA and the broker certificate, `mosquitto/passwd`. They are
-  set up once by hand and afterwards maintained by the deploy pipeline.
+  set up once by hand and afterwards maintained by the deploy pipeline. The nightly backup job
+  (`scripts/backup.sh` and the systemd units) is installed by the deploy pipeline too; Terraform owns only
+  the bucket it writes to.
 - **GitHub repository variables** used by CD, and the billing budget alert.
 - **The state bucket itself** (see below): Terraform cannot create the place where it keeps its own state.
 
@@ -70,9 +73,10 @@ or the IAM bindings of a working system deserves a second look before it is appl
 
 ## Safety rails
 
-- `prevent_destroy` on the static IP, the VM and the Workload Identity pool and provider. The IP is
-  inside the broker certificate and the firmware, the VM's disk holds the certificates and the
-  password file, and a deleted pool keeps its ID for 30 days. A plan that would destroy any of them fails.
+- `prevent_destroy` on the static IP, the VM, the Workload Identity pool and provider, and the backups bucket.
+  The IP is inside the broker certificate and the firmware, the VM's disk holds the certificates and the
+  password file, a deleted pool keeps its ID for 30 days, and the bucket holds the only copies of the data
+  that lives on the VM. A plan that would destroy any of them fails.
 - `ignore_changes` on the boot disk parameters: a newer Ubuntu image must not force a rebuild of the VM.
 - `allow_stopping_for_update` is not set, so changing the machine type or the service account fails
   instead of silently rebooting the VM.
@@ -102,3 +106,6 @@ not been rehearsed end to end. Expect these manual steps afterwards:
 - Add the secret values and set up the VM software as described in
   [`deploy/gcp/README.md`](../deploy/gcp/README.md), then set the GitHub variables.
 - If the first `apply` races the enabling of an API, run it again.
+- If only the VM was lost, its data is in the backups bucket: see
+  [Backups and restore](../deploy/gcp/README.md#backups-and-restore). In a new project the old bucket is
+  not there, so copy the newest `db/` and `certs/` objects out of it before the old project goes away.

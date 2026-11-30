@@ -5,7 +5,7 @@ One small VM runs the broker, the service and Caddy. Prometheus/Grafana are not 
 
 > This page is about the cloud deployment. To run everything locally with one command (no cloud needed), see the [Quick start in the root README](../../README.md#quick-start-local-one-command).
 
-> The cloud resources (VM, network, service accounts and permissions, registry, secret containers, Workload Identity) are also defined as code in [`infra/`](../../infra/README.md). The `gcloud` commands below are the same setup done by hand: a reference, not needed when you use Terraform. Terraform does not set up the VM software (Docker, swap, certificates), the secret values or the GitHub Variables.
+> The cloud resources (VM, network, service accounts and permissions, registry, secret containers, the backups bucket, Workload Identity) are also defined as code in [`infra/`](../../infra/README.md). The `gcloud` commands below are the same setup done by hand: a reference, not needed when you use Terraform. Terraform does not set up the VM software (Docker, swap, certificates), the secret values or the GitHub Variables.
 
 > Free tier: one e2-micro in `us-central1`, `us-west1` or `us-east1`, up to 30 GB of standard disk.
 > Google may bill the external IPv4 address separately: look for the "External IP" line in the billing report and set a budget alert.
@@ -17,7 +17,7 @@ git push to main → CI (tests, lint, vulncheck) → CD workflow:
   1. builds the Docker image and pushes it to Artifact Registry (tag = git commit SHA)
   2. opens an SSH session to the VM through an IAP tunnel (port 22 is closed to the internet)
   3. ships this folder to /opt/climate and runs scripts/deploy.sh there
-  4. deploy.sh writes .env from Secret Manager, pulls the image, restarts the service and waits until it is healthy
+  4. deploy.sh writes .env from Secret Manager, installs the nightly backup timer, pulls the image, restarts the service and waits until it is healthy
 ```
 
 - GitHub authenticates to Google with **Workload Identity Federation**: no JSON keys anywhere. Only runs of this repository on `main` can use the `github-deployer` service account.
@@ -65,7 +65,7 @@ gcloud services enable artifactregistry.googleapis.com iamcredentials.googleapis
 gcloud artifacts repositories create climate --repository-format=docker --location=us-central1
 
 # The VM runs as its own least-privilege service account (attached to the VM in step 5):
-# it may read the images and four secrets, nothing else
+# it may read the images and four secrets, nothing else (the right to add backups is Terraform-only: infra/backups.tf)
 PROJECT_ID=$(gcloud config get-value project)
 gcloud iam service-accounts create climate-vm --display-name="climate-vm runtime"
 VM_SA="climate-vm@${PROJECT_ID}.iam.gserviceaccount.com"
@@ -171,6 +171,104 @@ After editing `mosquitto/acl` or `mosquitto/passwd` run `sudo docker compose up 
 File ownership needs no manual work: the one-shot `mosquitto-init` service copies the config, ACL, password file and keys into a volume owned by uid 1883 (the broker user) on every `docker compose up`.
 
 The broker certificate is valid for 825 days from the day `gen-secrets.sh` ran. To renew it you need the CA key you stored off the VM.
+
+## Backups and restore
+
+Three things exist only on the VM's disk: the SQLite database (`climate.db`: the reading history and the sign-in sessions), the list of
+users approved in the bot (`access.json`), and the broker's certificates with the MQTT password file. Every night they are copied to a
+private Cloud Storage bucket, `<project-id>-climate-backups`.
+
+| Object | Holds | Written | Kept |
+|---|---|---|---|
+| `db/<UTC time>/climate.db.gz` | a consistent copy of the database | every night | 30 days |
+| `db/<UTC time>/access.json` | the approved users | every night | 30 days |
+| `certs/<UTC time>/certs.tgz` | `certs/ca.crt`, `certs/server.crt`, `certs/server.key`, `mosquitto/passwd` | only when they changed | no expiry (a few KB) |
+
+How it works:
+
+- Terraform ([`infra/backups.tf`](../../infra/backups.tf)) creates the bucket, the rule that deletes the `db/` copies after 30 days, and the
+  VM's right to add and read objects but not to delete or overwrite them, so a compromised VM cannot wipe its own backups. The bucket is
+  not part of the manual `gcloud` setup above.
+- `systemd/climate-backup.timer` starts `scripts/backup.sh` at 03:30 in Astana (22:30 UTC, plus up to 10 minutes of random delay). A run
+  missed while the VM was down starts at the next boot. `deploy.sh` installs both units, and the `sqlite3` package, on every deployment.
+- The database is copied with SQLite's online backup, which is consistent while the service keeps writing, and is checked with
+  `PRAGMA integrity_check` before it is uploaded. A plain `cp` of a database in WAL mode can miss the newest rows or be damaged.
+- If a run fails, the script sends a message to the admins in Telegram and the unit stays in the `failed` state.
+
+Not saved, and where it lives instead:
+
+- `ca.key`: it must never be on the VM, and it is needed to renew the broker certificate. Keep two copies of it, both off the VM.
+- The plain MQTT password of the `esp32` user: `mosquitto/passwd` holds only its hash. Keep the password in a password manager.
+- `.env` is rebuilt from Secret Manager on every deployment, Caddy obtains its certificate again, and `mosquitto-data` holds nothing that matters.
+
+Check the backups:
+
+```bash
+# On the VM
+systemctl list-timers climate-backup.timer           # when the next run is
+sudo journalctl -u climate-backup -n 20 --no-pager   # what the last run did
+sudo systemctl start climate-backup.service          # run it now
+
+# Anywhere with gcloud
+gcloud storage ls -r "gs://$(gcloud config get-value project)-climate-backups/"
+```
+
+### Restore the database
+
+Run this on the VM (`gcloud compute ssh climate-vm --zone=us-central1-a --tunnel-through-iap`). Steps 1 and 2 change nothing: run them from
+time to time as a rehearsal, because a backup that was never restored is only a hope.
+
+```bash
+sudo -i
+umask 077
+cd /opt/climate
+BUCKET="$(curl -fsS -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/project/project-id)-climate-backups"
+
+# 1. Download the newest copy (the names are UTC times, so the last one is the newest).
+LATEST="$(gcloud storage ls "gs://$BUCKET/db/" | sort | tail -n 1)"
+echo "restoring from $LATEST"
+mkdir /tmp/restore
+gcloud storage cp "${LATEST}climate.db.gz" "${LATEST}access.json" /tmp/restore/
+gunzip /tmp/restore/climate.db.gz
+
+# 2. Check it before touching anything: expect "ok", the number of readings and the time of the newest one.
+sqlite3 /tmp/restore/climate.db "PRAGMA integrity_check; SELECT count(*), datetime(max(ts), 'unixepoch') FROM readings"
+
+# 3. Put it in place. The service must be stopped: it keeps the file open. The old files are kept, not deleted.
+docker compose stop climate-app
+data="$(docker volume inspect --format '{{ .Mountpoint }}' climate_climate-data)"
+mkdir -p "$data/before-restore"
+mv "$data"/climate.db* "$data/before-restore/"   # an error here is fine when there is nothing to move
+install -m 600 -o "$(stat -c %u "$data")" -g "$(stat -c %g "$data")" /tmp/restore/climate.db "$data/climate.db"
+# Only if access.json is lost too (it brings back the approvals made until the night of the copy):
+# install -m 600 -o "$(stat -c %u "$data")" -g "$(stat -c %g "$data")" /tmp/restore/access.json "$data/access.json"
+docker compose start climate-app
+
+# 4. Check that the service is healthy and serves the history, then clean up.
+docker compose ps climate-app
+curl -s https://<SITE_ADDRESS>/api/v1/latest
+rm -r /tmp/restore
+```
+
+The files of the old database stay in `before-restore/` inside the volume until you delete them.
+
+### Restore the certificates
+
+If the VM's disk is lost, recreate the VM and run a deployment as described in the one-time setup, then run this on the VM. Rebuilding the VM
+from scratch has not been rehearsed end to end, see [`infra/README.md`](../../infra/README.md#rebuilding-in-an-empty-project).
+
+```bash
+sudo -i
+umask 077
+cd /opt/climate
+BUCKET="$(curl -fsS -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/project/project-id)-climate-backups"
+LATEST="$(gcloud storage ls "gs://$BUCKET/certs/" | sort | tail -n 1)"
+mkdir /tmp/restore
+gcloud storage cp "${LATEST}certs.tgz" /tmp/restore/
+tar -xzf /tmp/restore/certs.tgz -C /opt/climate   # certs/ca.crt, certs/server.crt, certs/server.key, mosquitto/passwd
+rm -r /tmp/restore
+docker compose up -d && docker compose restart mosquitto
+```
 
 ## Public HTTPS (Caddy)
 
