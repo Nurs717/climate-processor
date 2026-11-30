@@ -1,0 +1,12 @@
+[Unit]
+Description=Nightly backup of the climate data
+
+[Timer]
+# 03:30 in Astana (UTC+5), the quietest hour for the sensor and the owner; the delay spreads the start a little.
+OnCalendar=*-*-* 22:30:00 UTC
+RandomizedDelaySec=10min
+# A run missed because the VM was down starts at the next boot.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

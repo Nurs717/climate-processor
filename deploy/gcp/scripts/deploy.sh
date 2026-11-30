@@ -34,6 +34,13 @@ trap 'rm -f .env.new' EXIT
 } > .env.new
 mv .env.new .env
 
+# The nightly backup of the data that lives only on this VM (see backup.sh). It is set up before anything is
+# restarted, so a failure here stops the deployment early. Safe to repeat on every deploy.
+command -v sqlite3 >/dev/null || { apt-get update -qq && apt-get install -y -qq --no-install-recommends sqlite3; } >/dev/null
+install -m 644 systemd/climate-backup.service systemd/climate-backup.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now climate-backup.timer >/dev/null
+
 docker compose pull climate-app
 docker compose up -d --remove-orphans
 # Remove every image that no container uses, which includes the previous version of climate-app: each deploy

@@ -1,0 +1,13 @@
+[Unit]
+Description=Back up the climate data to Cloud Storage
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+# gcloud keeps its settings under $HOME, which systemd does not set for a unit without a User.
+Environment=HOME=/root
+# Started through bash, so it does not depend on the execute bit surviving the deploy bundle.
+ExecStart=/usr/bin/bash /opt/climate/scripts/backup.sh
+# A hung upload must not pile up behind the next run.
+TimeoutStartSec=15min
